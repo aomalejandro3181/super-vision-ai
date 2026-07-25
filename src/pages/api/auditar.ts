@@ -50,7 +50,10 @@ REGLAS DE ORO Y RECORRIDO DE EVALUACIÓN:
 3. MATERIAL POP: Ignora carteles de precios en papel, chispapas o publicidad colgada. Concéntrate en los envases.
 4. DEFINICIÓN DE FACING: Cuenta únicamente los frentes visibles de la cara FRONTAL (primera fila expuesta). No cuentes productos apilados detrás en profundidad.
 5. BORDES: Solo cuenta un producto si se observa al menos el 50% de su empaque en la foto.
-6. HUECOS/QUIEBRES: Un quiebre de stock es un espacio vacío REAL en la repisa dentro de la categoría. Si detectas quiebres, calcula sus coordenadas [ymin, xmin, ymax, xmax] en % (0 a 100).
+6. HUECOS/QUIEBRES ESTRICTOS: Un quiebre de stock es EXCLUSIVAMENTE la ausencia total de producto en la repisa. 
+    - Para marcar un quiebre, debes poder ver visualmente el fondo del anaquel, el metal/madera de la repisa vacía, o una sombra profunda.
+    - REGLA DE ORO: NUNCA dibujes una caja de quiebre (box_2d) sobre productos existentes. Si hay frascos, cajas o empaques (incluso si son de una variante, tamaño o color de tapa diferente al estándar), NO es un quiebre. 
+    - El área de las coordenadas [ymin, xmin, ymax, xmax] debe estar 100% vacía de envases. Si tienes dudas o el área no está totalmente vacía, no reportes el quiebre.
 
 Devuelve ÚNICAMENTE un JSON plano con este esquema exacto:
 {
