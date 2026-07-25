@@ -63,7 +63,7 @@ export default function AuditorScanner() {
             setLoading(false);
         }
     };
-};
+
 
 const processAudit = async () => {
     if (!imagePreview) return;
@@ -132,7 +132,7 @@ const compressAndConvertToBase64 = (file, maxWidth = 1280, maxHeight = 1280, qua
                 resolve(compressedBase64);
             };
 
-            img.onerror = (err) => reject(err);
+            image.onerror = (err) => reject(err);
         };
 
         reader.onerror = (err) => reject(err);
