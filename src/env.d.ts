@@ -9,6 +9,7 @@ interface ImportMetaEnv {
   readonly AI_BASE_URL?: string;
   readonly AI_API_KEY?: string;
   readonly AI_MODEL?: string;
+  readonly AI_FALLBACK_MODELS?: string;
 }
 
 interface ImportMeta {

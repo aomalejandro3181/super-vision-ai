@@ -14,6 +14,11 @@ export const prerender = false;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_AI_BASE_URL = 'https://openrouter.ai/api/v1';
 const DEFAULT_AI_MODEL = 'google/gemini-3.8-flash';
+const RETRYABLE_AI_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504, 529]);
+const AI_ATTEMPTS_PER_MODEL = 2;
+const AI_RETRY_DELAY_MS = 1500;
+const AI_REQUEST_TIMEOUT_MS = 45_000;
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -192,69 +197,136 @@ export const POST: APIRoute = async ({ request }) => {
 
     // 2. Analizar la imagen con el proveedor de IA configurado
     const prompt = buildPrompt({ categoria, marcaObjetivo, competidores, descripcionEmpaque });
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 90_000);
-    let response: Response;
-    try {
-      response = await fetch(`${aiBaseUrl}/chat/completions`, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          Authorization: `Bearer ${aiApiKey}`,
-          'Content-Type': 'application/json',
-          'User-Agent': 'super-vision-ai/1.0',
-        },
-        body: JSON.stringify({
-          model: aiModel,
-          temperature: 0,
-          messages: [
-            {
-              role: 'user',
-              content: [
-                { type: 'text', text: prompt },
-                { type: 'image_url', image_url: { url: foto.url } },
-              ],
+    const fallbackModels = (getServerEnv('AI_FALLBACK_MODELS') ?? '')
+      .split(',')
+      .map((model) => model.trim())
+      .filter(Boolean);
+    const modelos = [...new Set([aiModel, ...fallbackModels])];
+
+    let parsedResult: Record<string, unknown> | null = null;
+    let lastError = 'El proveedor de IA no devolvió una respuesta válida';
+
+    for (const modelo of modelos) {
+      for (let attempt = 1; attempt <= AI_ATTEMPTS_PER_MODEL; attempt++) {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), AI_REQUEST_TIMEOUT_MS);
+        let response: Response;
+        let rawResponseText = '';
+
+        try {
+          response = await fetch(`${aiBaseUrl}/chat/completions`, {
+            method: 'POST',
+            signal: controller.signal,
+            headers: {
+              Authorization: `Bearer ${aiApiKey}`,
+              'Content-Type': 'application/json',
+              'User-Agent': 'super-vision-ai/1.0',
             },
-          ],
-        }),
-      });
-    } catch (error: any) {
-      if (error?.name === 'AbortError') {
-        throw new Error('El proveedor de IA tardó demasiado en responder. Inténtalo de nuevo.');
+            body: JSON.stringify({
+              model: modelo,
+              temperature: 0,
+              messages: [
+                {
+                  role: 'user',
+                  content: [
+                    { type: 'text', text: prompt },
+                    { type: 'image_url', image_url: { url: foto.url } },
+                  ],
+                },
+              ],
+            }),
+          });
+          rawResponseText = await response.text();
+        } catch (error: any) {
+          const isTimeout = error?.name === 'AbortError';
+          lastError = isTimeout
+            ? `El proveedor de IA tardó demasiado en responder (${modelo}). Inténtalo de nuevo.`
+            : `No se pudo conectar con el proveedor de IA: ${error instanceof Error ? error.message : String(error)}`;
+          console.warn(
+            `[IA] ${modelo} intento ${attempt}/${AI_ATTEMPTS_PER_MODEL}: ${isTimeout ? 'timeout' : 'error de red'}`,
+          );
+          // Si un modelo se cuelga, pasar directo al siguiente en lugar de esperar otro timeout.
+          if (!isTimeout && attempt < AI_ATTEMPTS_PER_MODEL) {
+            await sleep(AI_RETRY_DELAY_MS * attempt);
+            continue;
+          }
+          break;
+        } finally {
+          clearTimeout(timeoutId);
+        }
+
+        let data: any;
+        try {
+          data = rawResponseText ? JSON.parse(rawResponseText) : null;
+        } catch {
+          data = null;
+        }
+
+        if (!response.ok || data?.error) {
+          const rawMessage =
+            data?.error?.message ??
+            data?.error ??
+            rawResponseText.slice(0, 300) ??
+            `Error HTTP ${response.status} del proveedor de IA`;
+          const providerMessage =
+            typeof rawMessage === 'string' ? rawMessage : JSON.stringify(rawMessage);
+          lastError = `Error del proveedor de IA: ${providerMessage}`;
+
+          const canRetry = RETRYABLE_AI_STATUSES.has(response.status);
+          const canFallback = canRetry || response.status === 404;
+          console.warn(
+            `[IA] ${modelo} intento ${attempt}/${AI_ATTEMPTS_PER_MODEL}: HTTP ${response.status}${canFallback ? ' (reintentando/respaldo)' : ''}`,
+          );
+
+          // Errores de autenticación o petición inválida: no tiene sentido reintentar.
+          if (!canFallback) throw new Error(lastError);
+
+          if (canRetry && attempt < AI_ATTEMPTS_PER_MODEL) {
+            await sleep(AI_RETRY_DELAY_MS * attempt);
+            continue;
+          }
+          break;
+        }
+
+        const responseContent = data?.choices?.[0]?.message?.content;
+        if (typeof responseContent !== 'string' || !responseContent.trim()) {
+          lastError = 'El proveedor de IA no devolvió contenido';
+          console.warn(
+            `[IA] ${modelo} intento ${attempt}/${AI_ATTEMPTS_PER_MODEL}: respuesta sin contenido`,
+          );
+          if (attempt < AI_ATTEMPTS_PER_MODEL) {
+            await sleep(AI_RETRY_DELAY_MS * attempt);
+            continue;
+          }
+          break;
+        }
+
+        try {
+          parsedResult = parseAiJson(responseContent);
+          break;
+        } catch (error: any) {
+          lastError =
+            error instanceof Error
+              ? error.message
+              : 'La respuesta del modelo no es un JSON válido';
+          console.warn(
+            `[IA] ${modelo} intento ${attempt}/${AI_ATTEMPTS_PER_MODEL}: respuesta JSON inválida`,
+          );
+          if (attempt < AI_ATTEMPTS_PER_MODEL) {
+            await sleep(AI_RETRY_DELAY_MS * attempt);
+            continue;
+          }
+          break;
+        }
       }
-      throw error;
-    } finally {
-      clearTimeout(timeoutId);
+
+      if (parsedResult) break;
     }
 
-    const rawResponseText = await response.text();
-    let data: any;
-    try {
-      data = JSON.parse(rawResponseText);
-    } catch {
-      data = null;
+    if (!parsedResult) {
+      throw new Error(lastError);
     }
 
-    if (!response.ok) {
-      const message =
-        data?.error?.message ||
-        data?.error ||
-        rawResponseText.slice(0, 300) ||
-        `Error HTTP ${response.status} del proveedor de IA`;
-      throw new Error(`Error del proveedor de IA: ${typeof message === 'string' ? message : JSON.stringify(message)}`);
-    }
-
-    if (data?.error) {
-      const message = data.error.message || JSON.stringify(data.error);
-      throw new Error(`Error del proveedor de IA: ${message}`);
-    }
-
-    const responseContent = data?.choices?.[0]?.message?.content;
-    if (typeof responseContent !== 'string' || !responseContent.trim()) {
-      throw new Error('El proveedor de IA no devolvió contenido');
-    }
-
-    const parsedResult = parseAiJson(responseContent);
     const metricas: MetricasAuditoria = normalizeAuditResult(parsedResult);
 
     // 3. Guardar la auditoría con las métricas embebidas en MongoDB
@@ -301,7 +373,12 @@ export const POST: APIRoute = async ({ request }) => {
       message.includes('No se pudo decodificar') ||
       message.includes('imagen está vacía')
         ? 400
-        : 500;
+        : message.includes('tardó demasiado')
+          ? 504
+          : message.startsWith('Error del proveedor') ||
+              message.startsWith('No se pudo conectar')
+            ? 503
+            : 500;
 
     return jsonResponse({ error: message }, status);
   }

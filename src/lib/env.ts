@@ -6,7 +6,8 @@ export type ServerEnvName =
   | 'OPENCODE_API_KEY'
   | 'AI_BASE_URL'
   | 'AI_API_KEY'
-  | 'AI_MODEL';
+  | 'AI_MODEL'
+  | 'AI_FALLBACK_MODELS';
 
 /**
  * Reads server-only environment variables from Vite/Astro (`import.meta.env`)

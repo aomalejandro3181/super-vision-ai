@@ -154,7 +154,7 @@ export default function AuditorScanner() {
             {error && (
                 <div role="alert" className="bg-red-50 border-2 border-red-700 p-3 rounded-xl shadow-[4px_4px_0px_0px_rgba(153,27,27,1)] space-y-2">
                     <div className="flex justify-between items-start gap-2">
-                        <p className="font-black text-red-800 text-sm">⚠️ No se pudo completar la auditoría</p>
+                        <p className="font-black text-red-800 text-sm">⚠️ No se pudo completar la solicitud</p>
                         <button
                             type="button"
                             onClick={() => setError(null)}
