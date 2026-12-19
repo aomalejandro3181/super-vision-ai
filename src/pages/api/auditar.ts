@@ -1,58 +1,153 @@
 import type { APIRoute } from 'astro';
 import { Buffer } from 'node:buffer';
-import { supabaseAdmin } from '../../lib/supabaseAdmin';
+import { deleteFoto, uploadFoto } from '../../lib/blob';
+import { getServerEnv } from '../../lib/env';
+import {
+  getAuditoriasCollection,
+  type AreaMejora,
+  type ConfianzaConteo,
+  type MetricasAuditoria,
+} from '../../lib/mongo';
 
 export const prerender = false;
 
-export const POST: APIRoute = async ({ request }) => {
-  try {
-    const { imageBase64, categoria, marcaObjetivo, competidores, descripcionEmpaque } = await request.json();
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const DEFAULT_AI_BASE_URL = 'https://openrouter.ai/api/v1';
+const DEFAULT_AI_MODEL = 'google/gemini-3.8-flash';
 
-    const OPENROUTER_API_KEY = import.meta.env.OPENROUTER_API_KEY;
+const jsonResponse = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
 
-    if (!OPENROUTER_API_KEY) {
-      return new Response(
-        JSON.stringify({ error: "Falta configurar la API Key de OpenRouter en .env" }), 
-        { status: 500 }
-      );
+function parseImageDataUrl(imageBase64: unknown): { buffer: Buffer; base64Data: string } {
+  if (typeof imageBase64 !== 'string' || !imageBase64.startsWith('data:image/')) {
+    throw new Error('La imagen debe enviarse como data URL base64 válida');
+  }
+
+  const separatorIndex = imageBase64.indexOf(';base64,');
+  if (separatorIndex === -1) {
+    throw new Error('La imagen debe estar codificada en base64');
+  }
+
+  const base64Data = imageBase64.slice(separatorIndex + ';base64,'.length);
+  if (!base64Data) {
+    throw new Error('La imagen está vacía');
+  }
+
+  const buffer = Buffer.from(base64Data, 'base64');
+  if (buffer.length === 0) {
+    throw new Error('No se pudo decodificar la imagen');
+  }
+  if (buffer.length > MAX_IMAGE_BYTES) {
+    throw new Error('La imagen supera el tamaño máximo permitido (8 MB)');
+  }
+
+  return { buffer, base64Data };
+}
+
+function validateAuditInput(payload: Record<string, unknown>) {
+  const categoria = typeof payload.categoria === 'string' ? payload.categoria.trim() : '';
+  const marcaObjetivo = typeof payload.marcaObjetivo === 'string' ? payload.marcaObjetivo.trim() : '';
+  const descripcionEmpaque =
+    typeof payload.descripcionEmpaque === 'string' ? payload.descripcionEmpaque.trim() : '';
+  const competidores = Array.isArray(payload.competidores)
+    ? payload.competidores
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim())
+        .filter(Boolean)
+    : [];
+
+  if (!categoria) throw new Error('Falta la categoría a auditar');
+  if (!marcaObjetivo) throw new Error('Falta la marca objetivo');
+  if (!descripcionEmpaque) throw new Error('Falta la descripción del empaque');
+  if (competidores.length === 0) throw new Error('Falta al menos un competidor');
+
+  return { categoria, marcaObjetivo, competidores, descripcionEmpaque };
+}
+
+function parseAiJson(rawContent: string): Record<string, unknown> {
+  let text = rawContent.trim();
+  text = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+
+  if (!text.startsWith('{')) {
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      text = text.slice(start, end + 1);
     }
-    // subir a supabase
-    const base64Data = imageBase64.split(';base64,').pop();
-    const imageBuffer = Buffer.from(base64Data, 'base64');
-    const fileName = `auditoria_${Date.now()}.jpg`;
+  }
 
-    const { data: uploadData, error: uploadError } = await supabaseAdmin.storage
-      .from('fotos-gondolas')
-      .upload(fileName, imageBuffer, { contentType: 'image/jpeg' });
+  const parsed = JSON.parse(text);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('La respuesta del modelo no es un objeto JSON válido');
+  }
+  return parsed as Record<string, unknown>;
+}
 
-      if (uploadError) {
-      console.error("Error al subir a Supabase Storage:", uploadError);
-      throw new Error(`Error al guardar la imagen: ${uploadError.message}`);
-    }
+function normalizeMejoras(value: unknown): AreaMejora[] {
+  if (!Array.isArray(value)) return [];
 
-    // Obtener la URL pública de la imagen
-    const { data: publicUrlData } = supabaseAdmin.storage
-      .from('fotos-gondolas')
-      .getPublicUrl(fileName);
+  return value.flatMap((item) => {
+    if (!item || typeof item !== 'object') return [];
+    const area = item as Record<string, unknown>;
+    const box = area.box_2d;
+    if (!Array.isArray(box) || box.length !== 4) return [];
 
-    const fotoUrl = publicUrlData.publicUrl;
+    const boxNumbers = box.map(Number);
+    if (boxNumbers.some((n) => !Number.isFinite(n))) return [];
 
-    const prompt = `
+    return [
+      {
+        tipo: typeof area.tipo === 'string' ? area.tipo : 'otro',
+        descripcion: typeof area.descripcion === 'string' ? area.descripcion : '',
+        box_2d: boxNumbers as [number, number, number, number],
+      },
+    ];
+  });
+}
+
+function normalizeAuditResult(result: Record<string, unknown>) {
+  const confianza = result.confianza_conteo;
+  const confianzaValida: ConfianzaConteo | undefined =
+    confianza === 'alta' || confianza === 'media' || confianza === 'baja' ? confianza : undefined;
+
+  return {
+    imagen_valida: typeof result.imagen_valida === 'boolean' ? result.imagen_valida : undefined,
+    confianza_conteo: confianzaValida,
+    target_facings: Number(result.target_facings) || 0,
+    competitor_facings: Number(result.competitor_facings) || 0,
+    stock_breaks: Number(result.stock_breaks) || 0,
+    analisis_paso_a_paso:
+      typeof result.analisis_paso_a_paso === 'string' ? result.analisis_paso_a_paso : '',
+    observation: typeof result.observation === 'string' ? result.observation : '',
+    areas_mejora: normalizeMejoras(result.areas_mejora),
+  };
+}
+
+function buildPrompt(params: {
+  categoria: string;
+  marcaObjetivo: string;
+  competidores: string[];
+  descripcionEmpaque: string;
+}) {
+  return `
 Eres un auditor experto de Trade Marketing. Tu objetivo es analizar con precisión la foto de la góndola/nevera provista.
 
-CATEGORÍA A EVALUAR: "${categoria}"
-MARCA OBJETIVO: "${marcaObjetivo}" (${descripcionEmpaque})
-COMPETIDORES DIRECTOS: ${competidores.join(", ")}
+CATEGORÍA A EVALUAR: "${params.categoria}"
+MARCA OBJETIVO: "${params.marcaObjetivo}" (${params.descripcionEmpaque})
+COMPETIDORES DIRECTOS: ${params.competidores.join(", ")}
 
 REGLAS DE ORO Y RECORRIDO DE EVALUACIÓN:
 1. CONTROL DE CALIDAD: Verifica si la imagen es lo suficientemente clara para auditar. Si está excesivamente borrosa o no se distinguen los productos, marca "imagen_valida": false.
-2. DELIMITACIÓN DE CATEGORÍA: Revisa las repisas de arriba a abajo. Analiza ÚNICAMENTE las filas donde se exponga la categoría "${categoria}". Ignora productos de otros rubros (harinas, pastas, papel, etc.).
+2. DELIMITACIÓN DE CATEGORÍA: Revisa las repisas de arriba a abajo. Analiza ÚNICAMENTE las filas donde se exponga la categoría "${params.categoria}". Ignora productos de otros rubros (harinas, pastas, papel, etc.).
 3. MATERIAL POP: Ignora carteles de precios en papel, chispapas o publicidad colgada. Concéntrate en los envases.
 4. DEFINICIÓN DE FACING: Cuenta únicamente los frentes visibles de la cara FRONTAL (primera fila expuesta). No cuentes productos apilados detrás en profundidad.
 5. BORDES: Solo cuenta un producto si se observa al menos el 50% de su empaque en la foto.
-6. HUECOS/QUIEBRES ESTRICTOS: Un quiebre de stock es EXCLUSIVAMENTE la ausencia total de producto en la repisa. 
+6. HUECOS/QUIEBRES ESTRICTOS: Un quiebre de stock es EXCLUSIVAMENTE la ausencia total de producto en la repisa.
     - Para marcar un quiebre, debes poder ver visualmente el fondo del anaquel, el metal/madera de la repisa vacía, o una sombra profunda.
-    - REGLA DE ORO: NUNCA dibujes una caja de quiebre (box_2d) sobre productos existentes. Si hay frascos, cajas o empaques (incluso si son de una variante, tamaño o color de tapa diferente al estándar), NO es un quiebre. 
+    - REGLA DE ORO: NUNCA dibujes una caja de quiebre (box_2d) sobre productos existentes. Si hay frascos, cajas o empaques (incluso si son de una variante, tamaño o color de tapa diferente al estándar), NO es un quiebre.
     - El área de las coordenadas [ymin, xmin, ymax, xmax] debe estar 100% vacía de envases. Si tienes dudas o el área no está totalmente vacía, no reportes el quiebre.
 
 Devuelve ÚNICAMENTE un JSON plano con este esquema exacto:
@@ -60,7 +155,7 @@ Devuelve ÚNICAMENTE un JSON plano con este esquema exacto:
   "imagen_valida": true,
   "confianza_conteo": "alta", // "alta", "media" o "baja"
   "analisis_paso_a_paso": "Resumen por repisa especificando filas analizadas e ignoradas.",
-  "target_facings": number, 
+  "target_facings": number,
   "competitor_facings": number,
   "stock_breaks": number,
   "areas_mejora": [
@@ -73,75 +168,141 @@ Devuelve ÚNICAMENTE un JSON plano con este esquema exacto:
   "observation": "Resumen ejecutivo del Share of Shelf y recomendaciones."
 }
 `;
+}
 
-    const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${OPENROUTER_API_KEY}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        "model": "openai/gpt-4o-mini",
-        "messages": [
-          {
-            "role": "user",
-            "content": [
-              { "type": "text", "text": prompt },
-              { "type": "image_url", "image_url": { "url": fotoUrl } }
-            ]
-          }
-        ]
-      })
+export const POST: APIRoute = async ({ request }) => {
+  let uploadedBlob: { url: string; pathname: string } | null = null;
+
+  try {
+    const payload = (await request.json()) as Record<string, unknown>;
+    const { categoria, marcaObjetivo, competidores, descripcionEmpaque } = validateAuditInput(payload);
+    const { buffer } = parseImageDataUrl(payload.imageBase64);
+
+    const aiBaseUrl = (getServerEnv('AI_BASE_URL') ?? DEFAULT_AI_BASE_URL).replace(/\/+$/, '');
+    const aiModel = getServerEnv('AI_MODEL') ?? DEFAULT_AI_MODEL;
+    const aiApiKey = getServerEnv('AI_API_KEY') ?? getServerEnv('OPENROUTER_API_KEY');
+
+    if (!aiApiKey) {
+      return jsonResponse({ error: 'Falta configurar AI_API_KEY u OPENROUTER_API_KEY' }, 500);
+    }
+
+    // 1. Subir la foto a Vercel Blob
+    const foto = await uploadFoto(buffer, `auditoria_${Date.now()}.jpg`);
+    uploadedBlob = foto;
+
+    // 2. Analizar la imagen con el proveedor de IA configurado
+    const prompt = buildPrompt({ categoria, marcaObjetivo, competidores, descripcionEmpaque });
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 90_000);
+    let response: Response;
+    try {
+      response = await fetch(`${aiBaseUrl}/chat/completions`, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          Authorization: `Bearer ${aiApiKey}`,
+          'Content-Type': 'application/json',
+          'User-Agent': 'super-vision-ai/1.0',
+        },
+        body: JSON.stringify({
+          model: aiModel,
+          temperature: 0,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: prompt },
+                { type: 'image_url', image_url: { url: foto.url } },
+              ],
+            },
+          ],
+        }),
+      });
+    } catch (error: any) {
+      if (error?.name === 'AbortError') {
+        throw new Error('El proveedor de IA tardó demasiado en responder. Inténtalo de nuevo.');
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    const rawResponseText = await response.text();
+    let data: any;
+    try {
+      data = JSON.parse(rawResponseText);
+    } catch {
+      data = null;
+    }
+
+    if (!response.ok) {
+      const message =
+        data?.error?.message ||
+        data?.error ||
+        rawResponseText.slice(0, 300) ||
+        `Error HTTP ${response.status} del proveedor de IA`;
+      throw new Error(`Error del proveedor de IA: ${typeof message === 'string' ? message : JSON.stringify(message)}`);
+    }
+
+    if (data?.error) {
+      const message = data.error.message || JSON.stringify(data.error);
+      throw new Error(`Error del proveedor de IA: ${message}`);
+    }
+
+    const responseContent = data?.choices?.[0]?.message?.content;
+    if (typeof responseContent !== 'string' || !responseContent.trim()) {
+      throw new Error('El proveedor de IA no devolvió contenido');
+    }
+
+    const parsedResult = parseAiJson(responseContent);
+    const metricas: MetricasAuditoria = normalizeAuditResult(parsedResult);
+
+    // 3. Guardar la auditoría con las métricas embebidas en MongoDB
+    const collection = await getAuditoriasCollection();
+    const insertResult = await collection.insertOne({
+      created_at: new Date(),
+      categoria,
+      marca_objetivo: marcaObjetivo,
+      competidores,
+      descripcion_empaque: descripcionEmpaque,
+      foto_url: foto.url,
+      foto_pathname: foto.pathname,
+      metricas,
     });
 
-    const data = await response.json();
+    // La auditoría ya está guardada: no borrar el blob si algo falla al serializar la respuesta.
+    uploadedBlob = null;
 
-    if (data.error) throw new Error(data.error.message);
-
-    // CORREGIR EL JSON
-    let responseText = data.choices[0].message.content.trim();
-    if (responseText.startsWith("```")) {
-      responseText = responseText.replace(/^```json\s*/, "").replace(/```$/, "").trim();
-    }
-    const auditResult = JSON.parse(responseText);
-
-    // Guardar en la Base de Datos PostgreSQL
-    // 3a. Insertar en la tabla 'auditorias'
-    const { data: auditRecord, error: dbError1 } = await supabaseAdmin
-      .from('auditorias')
-      .insert([
-        {
-          foto_url: fotoUrl
-        }
-      ])
-      .select()
-      .single();
-
-      if (dbError1) {
-        console.error("Error al insertar la auditoría: ", dbError1)
-      } else if(auditRecord){
-        // Insertar métricas en la tabla 'metricas_auditoria'
-        const { error: dbError2 } = await supabaseAdmin
-        .from('metricas_auditoria')
-        .insert([
-          {
-            auditoria_id: auditRecord.id,
-            analisis_paso_a_paso: auditResult.analisis_paso_a_paso,
-            target_facings: auditResult.target_facings,
-            competitor_facings: auditResult.competitor_facings,
-            stock_breaks: auditResult.stock_breaks,
-            observation: auditResult.observation
-          }
-        ]);
-        if (dbError2) console.error("Error insertando métricas:", dbError2);
-      }
-      // Devolver el resultado de la IA junto a la URL de Supabase
-      return new Response(
-      JSON.stringify({ ...auditResult, fotoUrl }), 
-      { status: 200, headers: { "Content-Type": "application/json" } }
-    );
-
+    const areasMejora = metricas.areas_mejora;
+    return jsonResponse({
+      id: insertResult.insertedId.toString(),
+      imagen_valida: metricas.imagen_valida,
+      confianza_conteo: metricas.confianza_conteo,
+      target_facings: metricas.target_facings,
+      competitor_facings: metricas.competitor_facings,
+      stock_breaks: metricas.stock_breaks,
+      analisis_paso_a_paso: metricas.analisis_paso_a_paso,
+      observation: metricas.observation,
+      areas_mejora: areasMejora,
+      fotoUrl: foto.url,
+    });
   } catch (error: any) {
-    return new Response(JSON.stringify({ error: error.message }), { status: 500 });
+    // Si se subió una foto pero no se llegó a guardar la auditoría, limpiar el blob huérfano.
+    if (uploadedBlob) {
+      await deleteFoto(uploadedBlob.url).catch((cleanupError) => {
+        console.error('No se pudo eliminar el blob huérfano:', cleanupError);
+      });
+    }
+
+    const message = error instanceof Error ? error.message : String(error);
+    const status =
+      message.includes('La imagen') ||
+      message.includes('Falta') ||
+      message.includes('No se pudo decodificar') ||
+      message.includes('imagen está vacía')
+        ? 400
+        : 500;
+
+    return jsonResponse({ error: message }, status);
   }
 };

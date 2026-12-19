@@ -53,7 +53,7 @@ export default function HistorialAuditorias() {
             </div>
 
             {historial.map((item) => {
-                const metricas = item.metricas_auditoria?.[0] || {};
+                const metricas = item.metricas || {};
                 const fecha = new Date(item.created_at).toLocaleDateString('es-VE', {
                     day: '2-digit',
                     month: 'short',

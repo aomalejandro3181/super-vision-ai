@@ -126,3 +126,9 @@ DerivedData/
 # Playgrounds
 timeline.xctimeline
 playground.xcworkspace
+# Astro generated types
+.astro/
+
+# Vercel build output
+.vercel/
+
